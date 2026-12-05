@@ -27,7 +27,6 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
@@ -227,9 +226,6 @@ def match_kv_cache(
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
         )
-    acct = cache_accounting.ACCOUNTING
-    if acct is not None:
-        acct.stash_match(req, match_result, input_len=len(token_ids))
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,
@@ -237,12 +233,14 @@ def match_kv_cache(
         req.best_match_node,
         req.host_hit_length,
         req.mamba_host_hit_length,
+        req.full_kv_hit_length,
     ) = (
         match_result.last_device_node,
         match_result.last_host_node,
         match_result.best_match_node,
         match_result.host_hit_length,
         match_result.mamba_host_hit_length,
+        match_result.full_kv_hit_length,
     )
     req.matched_window_host_hit_lengths = dict(match_result.window_host_hit_lengths)
     max_len = req._compute_max_prefix_len(len(token_ids))

@@ -2279,17 +2279,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> None:
         acct = cache_accounting.ACCOUNTING
         if acct is not None:
-            acct.evict_begin("path_trim", requested=None, emit=False)
-        try:
-            self.component_of(TREE_STATE)._evict_excess_path_states(
-                self.node_by_id(tail_node_id),
-                device_frees,
-                host_frees,
-                cache_actions=cache_actions,
-            )
-        finally:
-            if acct is not None:
-                acct.evict_end()
+            acct.fold_victims("other")
+        self.component_of(TREE_STATE)._evict_excess_path_states(
+            self.node_by_id(tail_node_id),
+            device_frees,
+            host_frees,
+            cache_actions=cache_actions,
+        )
+        if acct is not None:
+            acct.fold_victims("path_trim")
 
     def _reclaim_full_host_duplicates(
         self,

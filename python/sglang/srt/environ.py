@@ -851,8 +851,7 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
-    # JSONL path for unified radix cache accounting (unified_cache/accounting.py);
-    # unset = off. Takes $VARS and a {stdout_dir} placeholder.
+    # JSONL path for unified_cache/accounting.py telemetry; unset = off.
     SGLANG_CACHE_ACCOUNTING_LOG = EnvStr(None)
     SGLANG_CACHE_ACCOUNTING_INTERVAL_S = EnvFloat(1.0)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)

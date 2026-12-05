@@ -1169,30 +1169,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return EvictResult()
         acct = cache_accounting.ACCOUNTING
-        if acct is None:
-            return self._evict_impl(params, demand=demand, satisfied=satisfied)
-        acct.evict_begin(
-            "evict",
-            requested={
-                "full_tokens": params.num_tokens,
-                "state_slots": params.mamba_num,
-                "to_target": satisfied is not None or demand is not None,
-            },
-        )
-        result = None
-        try:
-            result = self._evict_impl(params, demand=demand, satisfied=satisfied)
-        finally:
-            acct.evict_end(result)
-        return result
-
-    def _evict_impl(
-        self,
-        params: EvictParams,
-        *,
-        demand: Optional[dict[ComponentType, int]],
-        satisfied: Optional[Callable[[], bool]],
-    ) -> EvictResult:
+        if acct is not None:
+            # Frees seen before this call are not part of its evict record.
+            acct.fold_victims("other")
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1218,6 +1197,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
+        if acct is not None:
+            acct.on_evict()
         return EvictResult(
             num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
             mamba_num_evicted=tracker.get(self.slot_id(TREE_STATE), 0),
@@ -1804,7 +1785,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         acct = cache_accounting.ACCOUNTING
         if acct is not None:
-            acct.on_checkpoint(req, up_to=up_to, is_finished=is_finished)
+            acct.on_checkpoint(req, is_finished=is_finished)
         if is_finished:
             if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
                 self._touch_prompt_checkpoint(req, previous_prefix_len)

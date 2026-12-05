@@ -380,12 +380,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
-from sglang.srt.mem_cache.unified_cache.accounting import (
-    CacheAccounting,
-)
-from sglang.srt.mem_cache.unified_cache.accounting import (
-    init_from_env as init_cache_accounting_from_env,
-)
+from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
@@ -557,8 +552,6 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
-    # Set by maybe_init_cache_accounting; None (off) for stubs built via __new__.
-    cache_accounting: Optional[CacheAccounting] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -838,7 +831,6 @@ class Scheduler(
         self.init_dp_attn_adapter()
 
         self.init_pool_stats_observer()
-
         self.maybe_init_cache_accounting()
 
         self.init_invariant_checker()
@@ -2389,7 +2381,9 @@ class Scheduler(
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True
                 self.on_idle()
-            self.maybe_log_cache_accounting()
+            acct = cache_accounting.ACCOUNTING
+            if acct is not None:
+                acct.maybe_snapshot(step=self.forward_ct)
 
             # Update last_batch
             self.last_batch = batch
@@ -2451,7 +2445,9 @@ class Scheduler(
             else:
                 self._sched_idled = True
             # After the launch, so the census walk overlaps the forward.
-            self.maybe_log_cache_accounting()
+            acct = cache_accounting.ACCOUNTING
+            if acct is not None:
+                acct.maybe_snapshot(step=self.forward_ct)
 
             # Process the last batch
             if self.last_batch:
@@ -3057,16 +3053,10 @@ class Scheduler(
         )
 
     def maybe_init_cache_accounting(self) -> None:
-        """Start the SGLANG_CACHE_ACCOUNTING_LOG JSONL writer on TP rank 0."""
-        self.cache_accounting = None
+        """Start SGLANG_CACHE_ACCOUNTING_LOG telemetry on TP rank 0."""
         if get_parallel().tp_rank == 0:
-            self.cache_accounting = init_cache_accounting_from_env(self.tree_cache)
-
-    def maybe_log_cache_accounting(self) -> None:
-        """Write a cache accounting snapshot when one is due."""
-        if self.cache_accounting is not None:
-            self.cache_accounting.maybe_snapshot(
-                step=self.forward_ct,
+            cache_accounting.start(
+                tree_cache=self.tree_cache,
                 request_lists=self.request_lists,
                 pool_stats_observer=self.pool_stats_observer,
             )
@@ -5437,8 +5427,9 @@ class Scheduler(
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
         self.invariant_checker.check_admitted(admitted)
-        if self.cache_accounting is not None:
-            self.cache_accounting.on_admitted(admitted)
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None:
+            acct.on_admitted(admitted)
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
