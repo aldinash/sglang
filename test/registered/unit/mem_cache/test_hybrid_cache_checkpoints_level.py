@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -19,7 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
@@ -32,7 +33,11 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
-from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+from sglang.test.kits.unified_radix_cache.fixtures import (
+    build_fixture,
+    node_device_lock_ref,
+    node_device_value,
+)
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
@@ -170,6 +175,97 @@ class TestRequestEndCheckpoints(CustomTestCase):
         self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
         cache.sanity_check()
+
+
+class TestSkipDecodeLockAtLevel2(CustomTestCase):
+    """SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK sizes the state pool for running requests
+    that no longer lock their matched state once the prompt is done. Level 2
+    defers a running request's checkpoint, so the lock has to go on that deferred
+    path; otherwise it stays until finish, where the path-cap prune skips it."""
+
+    def _second_turn(self):
+        # Turn 1 leaves its state at 8 in the tree; turn 2 matches it, copies it
+        # into its own slot and locks the match, as admission does.
+        cache, allocator, pool = _build(2)
+        first = _running_req(cache, allocator, pool, up_to=8)
+        first.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(first, up_to=len(PROMPT))
+        cache.unlock(first.lock)
+        req = Req(
+            rid="turn2",
+            origin_input_text="",
+            origin_input_ids=array("q", PROMPT),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.init_next_round_input(cache)
+        self.assertEqual(req.prefix_len, 8)
+        self.assertIsNotNone(req.kv.mamba_cow_src_index)
+        matched = req.last_node
+        req.lock = cache.lock(matched)
+        acquire_rows(pool, pool.state, [req])
+        prefix = cache.prefix_device_indices(req)
+        pool.write((req.kv.req_pool_idx, slice(0, 8)), prefix)
+        pool.write((req.kv.req_pool_idx, slice(8, 16)), allocator.alloc(8))
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = len(PROMPT)
+        req.kv.mamba_cow_src_index = None  # the first chunk's forward copies it
+        return cache, pool, req, matched
+
+    def _prefill(self, cache, req, up_to):
+        req.kv.mamba_last_track_seqlen = up_to
+        req.extend_end = up_to
+        cache.checkpoint(req, up_to=up_to)
+
+    def _finish(self, cache, req):
+        req.finished_reason = FINISH_LENGTH(length=0)
+        req.kv.mamba_last_track_seqlen = len(PROMPT)
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_prompt_end_releases_the_matched_state(self):
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(skip):
+                    cache, pool, req, matched = self._second_turn()
+                    # A chunk inside the prompt keeps the lock.
+                    self._prefill(cache, req, up_to=12)
+                    self.assertEqual(
+                        node_device_lock_ref(cache, matched, ComponentType.MAMBA), 1
+                    )
+                    self._prefill(cache, req, up_to=len(PROMPT))
+                    self.assertEqual(_cached_len(cache, PROMPT), 8)  # deferred
+                    self.assertEqual(
+                        node_device_lock_ref(cache, matched, ComponentType.MAMBA),
+                        0 if skip else 1,
+                    )
+                    self.assertEqual(
+                        ComponentType.MAMBA in req.lock.receipt.skipped_lock_components,
+                        skip,
+                    )
+                    self.assertGreater(
+                        node_device_lock_ref(cache, matched, ComponentType.FULL), 0
+                    )
+                    cache.sanity_check()
+                    # Only a released state gives its slot back while the request runs.
+                    free = pool.mamba_allocator.available_size()
+                    cache.evict(EvictParams(mamba_num=1))
+                    self.assertEqual(
+                        pool.mamba_allocator.available_size(), free + int(skip)
+                    )
+                    self._finish(cache, req)
+
+    def test_finish_prunes_the_previous_turn_state(self):
+        # Level 2 keeps one state per path: the finish's prune drops the state the
+        # request started from only if the request no longer locks it.
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(skip):
+                    cache, pool, req, matched = self._second_turn()
+                    self._prefill(cache, req, up_to=len(PROMPT))
+                    self._finish(cache, req)
+                    state = node_device_value(cache, matched, ComponentType.MAMBA)
+                    self.assertEqual(state is None, skip)
 
 
 # The decode checkpoint grid is lcm(chunk, page, interval) = the interval. It is
