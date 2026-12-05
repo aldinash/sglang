@@ -19,9 +19,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.common import peek_uncached_len
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
-    TreePathNodeInfo,
+from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.kits.unified_radix_cache.fixtures import (
+    build_fixture,
+    match_prefix,
+    node_children,
 )
+from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -111,62 +115,49 @@ class TestSchedulerSlackHook(CustomTestCase):
         self.assertIn("uncached_tokens=22000", logs.output[0])
 
 
-class _PathTreeCore:
-    """One root path of nodes ending at `ends`; answers read-only queries only."""
-
-    def __init__(self, ends, states, matched_len):
-        self.path = tuple(
-            TreePathNodeInfo(
-                node_id=i + 1,
-                parent_id=i,
-                path_start=start,
-                path_end=end,
-                full_value_len=end - start,
-                num_children=1,
-            )
-            for i, (start, end) in enumerate(zip((0,) + ends[:-1], ends))
-        )
-        self.states = states
-        self.matched_len = matched_len
-
-    def match_full_device_prefix(self, key):
-        return self.matched_len, self.path[-1].node_id, self.path[-1].path_end
-
-    def collect_path_info(self, end_node_ids):
-        return (self.path,)
-
-    def get_component_device_value(self, node_id, component_type):
-        assert component_type == ComponentType.MAMBA
-        return 7 if self.states[node_id - 1] else None
-
-    def match_prefix(self, params):
-        raise AssertionError("the peek must not run the mutating match")
+def _num_nodes(cache, node_id) -> int:
+    return 1 + sum(_num_nodes(cache, c) for c in node_children(cache, node_id))
 
 
-def _req(num_tokens: int):
-    return SimpleNamespace(
-        origin_input_ids=array("q", range(num_tokens)),
-        output_ids=array("q"),
-        extra_key=None,
-        cache_salt=None,
-        _user_cache_salt=None,
-        media_prefix_identity=None,
-        _compute_max_prefix_len=lambda n: n - 1,
+class TestPeekUncachedLen(UnifiedRadixCacheFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=1,
+        components=(ComponentType.FULL, ComponentType.MAMBA),
+        kv_size=512,
+        max_context_len=256,
+        mamba_cache_size=16,
     )
 
+    def test_peek_equals_the_admission_extend_without_splitting(self):
+        with patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            cache, allocator, pool = build_fixture(self.cfg)
+        a = list(range(1, 33))
+        b = list(range(100, 116))
+        c = list(range(200, 212))
+        d = list(range(300, 304))
+        self._insert(cache, allocator, pool, a)
+        self._insert(cache, allocator, pool, a + b)
+        self._insert(cache, allocator, pool, a + b + d)
+        # a + b keeps its KV but loses its state.
+        ab = match_prefix(cache, a + b).best_match_node
+        self._evict_device_component(cache, ab, ComponentType.MAMBA)
 
-class TestPeekUncachedLen(CustomTestCase):
-    def test_hybrid_prefix_ends_at_the_deepest_whole_node_with_a_state(self):
-        # KV matches into the third node; the second node holds KV without a state.
-        core = _PathTreeCore(
-            ends=(8192, 20480, 24576), states=(True, False, True), matched_len=22000
-        )
-        tree_cache = SimpleNamespace(
-            tree_core=core,
-            is_mamba_enabled=True,
-            window_reprefill_tail_tokens=lambda req: 0,
-        )
-        self.assertEqual(peek_uncached_len(_req(25000), tree_cache), 25000 - 8192)
+        # State at the leaf; KV without a state; a match ending inside a node.
+        for tokens, uncached in (
+            (a + b + d + c, 12),
+            (a + b + c, 28),
+            (a + b + d[:2] + c, 30),
+        ):
+            req = self._make_req(pool)
+            req.origin_input_ids = array("q", tokens)
+            num_nodes = _num_nodes(cache, cache.root_node_handle())
+            self.assertEqual(peek_uncached_len(req, cache), uncached)
+            self.assertEqual(_num_nodes(cache, cache.root_node_handle()), num_nodes)
+            req.init_next_round_input(cache, cow_mamba=False)
+            self.assertEqual(len(tokens) - req.prefix_len, uncached)
 
 
 if __name__ == "__main__":
