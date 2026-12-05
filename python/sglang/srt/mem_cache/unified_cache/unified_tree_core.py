@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -2276,12 +2277,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None:
+            acct.fold_victims("other")
         self.component_of(TREE_STATE)._evict_excess_path_states(
             self.node_by_id(tail_node_id),
             device_frees,
             host_frees,
             cache_actions=cache_actions,
         )
+        if acct is not None:
+            acct.fold_victims("path_trim")
 
     def _reclaim_full_host_duplicates(
         self,
@@ -2562,6 +2568,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None and EvictLayer.DEVICE in target:
+            acct.on_component_evict(node, comp.component_type, device_freed)
         if tracker is not None:
             if EvictLayer.DEVICE in target:
                 tracker[comp.component_type] += device_freed

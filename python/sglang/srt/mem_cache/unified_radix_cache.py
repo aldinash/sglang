@@ -91,6 +91,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -1167,6 +1168,10 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> EvictResult:
         if self.disable:
             return EvictResult()
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None:
+            # Frees seen before this call are not part of its evict record.
+            acct.fold_victims("other")
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1192,6 +1197,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
+        if acct is not None:
+            acct.on_evict()
         return EvictResult(
             num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
             mamba_num_evicted=tracker.get(self.slot_id(TREE_STATE), 0),
@@ -1776,6 +1783,9 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None:
+            acct.on_checkpoint(req, is_finished=is_finished)
         if is_finished:
             if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
                 self._touch_prompt_checkpoint(req, previous_prefix_len)
