@@ -70,6 +70,53 @@ def fp8_group_quant_fusion_allowed() -> bool:
     )
 
 
+def sm90_silu_mul_quant_supported(down_proj: RowParallelLinear) -> bool:
+    """SGLANG_FUSE_SILU_MUL_QUANT: whether ``down_proj`` is a [128, 128] block-FP8
+    linear on plain SM90 DeepGEMM, which takes silu_mul_block_fp8_quant's pair."""
+    if not (
+        envs.SGLANG_FUSE_SILU_MUL_QUANT.get() and is_cuda() and get_platform().is_sm90
+    ):
+        return False
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        _deepgemm_block_fp8_supported,
+        _fp8_block_gemv_enabled,
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    method = down_proj.quant_method
+    shape = (down_proj.output_size, down_proj.input_size_per_partition)
+    return (
+        down_proj.input_is_parallel
+        and down_proj.params_dtype == torch.bfloat16
+        and type(method) is Fp8LinearMethod
+        and method.weight_block_size == [128, 128]
+        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        # The bare callable: no ue8m0 activation scales bound, not the H20 hybrid.
+        and method.w8a8_block_fp8_linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+        and not _fp8_block_gemv_enabled()  # the opt-in GEMV wants row-major scales
+        and _deepgemm_block_fp8_supported(shape, [128, 128], torch.bfloat16)
+    )
+
+
+def silu_mul_block_fp8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """SiLU(gate) * up as FP8 in 1x128 groups with the column-major TMA-aligned fp32
+    scales that DeepGEMM's own SM90 input quantization makes. "dense" rounds the
+    product to bf16 before the group absmax, as SiluAndMul's stored output is, so
+    the pair is bit-identical to SiluAndMul followed by that quantization."""
+    from sglang.kernels.ops.quantization.per_token_group_quant import (
+        per_token_group_quant,
+    )
+
+    return per_token_group_quant(
+        x,
+        group_size=128,
+        column_major_scales=True,
+        fuse_silu_and_mul=True,
+        silu_and_mul_mode="dense",
+    )
+
+
 class DenseSiluAndMulQuant:
     """Keep the normal activation unless down_proj can consume our FP8 tuple."""
 

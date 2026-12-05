@@ -84,6 +84,10 @@ from sglang.srt.layers.moe.utils import (
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_activation import (
+    silu_mul_block_fp8_quant,
+    sm90_silu_mul_quant_supported,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -114,6 +118,7 @@ from sglang.srt.models.utils import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -224,6 +229,9 @@ class Qwen2MoeMLP(nn.Module):
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
+        # SGLANG_FUSE_SILU_MUL_QUANT (SM90 block-FP8 DeepGEMM down_proj): one
+        # kernel replaces act_fn + down_proj's input quantization.
+        self._fuse_silu_mul_quant = sm90_silu_mul_quant_supported(self.down_proj)
 
     def forward(
         self,
@@ -233,7 +241,16 @@ class Qwen2MoeMLP(nn.Module):
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
             return x
-        x = self.act_fn(gate_up)
+        if (
+            self._fuse_silu_mul_quant
+            and gate_up.dim() == 2
+            and gate_up.shape[0] > 0
+            and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
+            and not hasattr(self.down_proj, "base_layer")  # LoRA reads the activation
+        ):
+            x = silu_mul_block_fp8_quant(gate_up)
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 

@@ -1663,6 +1663,8 @@ class Envs:
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
     SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
+    # SM90 dense MLPs: one SiLU*mul + FP8 quant kernel feeds a DeepGEMM down_proj.
+    SGLANG_FUSE_SILU_MUL_QUANT = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
     # ===================================================================
