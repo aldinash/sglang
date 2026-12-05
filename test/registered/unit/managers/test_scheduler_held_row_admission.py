@@ -1,6 +1,6 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, a prefill held within its TTFT slack
+lets the ones behind it pass, and the shortest-prefill-first load scaling reaches admission."""
 
 import inspect
 import unittest
@@ -118,7 +118,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        if final_chunk is not None:
+            move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.policy = Mock(
@@ -204,6 +205,29 @@ class TestHeldRowAdmission(CustomTestCase):
                 can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
+
+    def test_slack_held_request_is_skipped_and_the_one_behind_admitted(self):
+        running = [_Req(holds_row=True)]
+        held, behind = _Req(holds_row=False), _Req(holds_row=False)
+        running_batch = ScheduleBatch(reqs=running)
+        s = self._scheduler(running, None, [held, behind])
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(s, "_held_prefill_within_slack", return_value=held),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None, running_batch=running_batch
+                )
+        self.assertEqual(built.exception.args[0], [behind])
+        self.assertIsNone(s.chunked_req)
+        self.assertEqual(list(s.waiting_queue), [held])
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]

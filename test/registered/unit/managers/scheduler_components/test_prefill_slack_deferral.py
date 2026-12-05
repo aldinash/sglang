@@ -12,7 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_slack_deferral import (
     MAX_WAITING_REQS,
-    should_hold_prefill,
+    big_prefill_to_hold,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -31,11 +31,14 @@ from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixture
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def _hold(**overrides) -> bool:
-    # A 22k-token prefill (2 s at 11k tok/s) that arrived at t=100: deadline t=102.
+# 2 s of prefill at 11k tok/s, entered at t=100: alone, its deadline is t=102.
+_BIG = (100.0, 22000)
+
+
+def _decide(waiting, **overrides):
     values = dict(
         now=101.0,
-        waiting=[(100.0, 22000)],
+        num_waiting=MAX_WAITING_REQS,
         num_decoding=12,
         chunk_in_progress=False,
         min_decode_reqs=8,
@@ -45,7 +48,7 @@ def _hold(**overrides) -> bool:
         margin_s=1.0,
     )
     values.update(overrides)
-    return should_hold_prefill(**values)
+    return big_prefill_to_hold(waiting=waiting, **values)
 
 
 def _read_only(*requests):
@@ -53,50 +56,48 @@ def _read_only(*requests):
     raise AssertionError("read a waiting request the decision does not need")
 
 
-class TestShouldHoldPrefill(CustomTestCase):
-    def test_big_prefill_with_slack_is_held(self):
-        self.assertTrue(_hold())
+class TestBigPrefillToHold(CustomTestCase):
+    def test_single_big_is_held_while_small_ones_wait(self):
+        waiting = [(100.2, 1500), _BIG, (100.5, 1500)]
+        self.assertEqual(_decide(waiting), (1, "hold"))
 
-    def test_held_until_deadline_net_of_its_own_prefill_time(self):
-        self.assertTrue(_hold(now=101.99))
-        self.assertFalse(_hold(now=102.0))
-        # 33k tokens take 3 s: the deadline moves to t=101.
-        self.assertFalse(_hold(waiting=[(100.0, 33000)]))
+    def test_second_big_arrival_releases(self):
+        self.assertEqual(_decide([_BIG, (100.5, 21000)]), (None, "other_big"))
 
-    def test_queued_arrival_counts_the_prefill_ahead_of_it(self):
-        # A (21k) alone may wait until t=2.09; B (21k, t=1) prefills after A,
-        # so both must start by t=1.18.
-        a, b = (0.0, 21000), (1.0, 21000)
-        self.assertTrue(_hold(now=1.5, waiting=[a]))
-        self.assertFalse(_hold(now=1.5, waiting=[a, b]))
+    def test_deadline_counts_its_own_prefill_and_the_small_ones_passing_it(self):
+        self.assertEqual(_decide([_BIG], now=101.99), (0, "hold"))
+        self.assertEqual(_decide([_BIG], now=102.0), (None, "deadline"))
+        # 11k small tokens (1 s) run first: the deadline moves to t=101.
+        small = [(100.5, 5500), (100.6, 5500)]
+        self.assertEqual(_decide([_BIG, *small], now=100.99), (0, "hold"))
+        self.assertEqual(_decide([_BIG, *small], now=101.0), (None, "deadline"))
 
-    def test_small_head_runs_without_reading_the_rest(self):
-        self.assertTrue(_hold(waiting=[(100.0, 8192)]))
-        self.assertFalse(_hold(waiting=_read_only((100.0, 8191))))
+    def test_big_starts_at_min_uncached_tokens(self):
+        self.assertEqual(_decide([(100.0, 8192)]), (0, "hold"))
+        self.assertEqual(_decide([(100.0, 8191)]), (None, "no_big"))
 
-    def test_few_decoding_requests_run_without_reading_the_queue(self):
-        self.assertTrue(_hold(num_decoding=8))
-        self.assertFalse(_hold(num_decoding=7, waiting=_read_only()))
-
-    def test_chunk_in_progress_runs_without_reading_the_queue(self):
-        self.assertFalse(_hold(chunk_in_progress=True, waiting=_read_only()))
-
-    def test_empty_queue_runs(self):
-        self.assertFalse(_hold(waiting=[]))
+    def test_cheap_checks_read_no_waiting_request(self):
+        self.assertEqual(_decide([_BIG], num_decoding=8), (0, "hold"))
+        for overrides, reason in (
+            (dict(chunk_in_progress=True), "chunk"),
+            (dict(num_decoding=7), "decoders"),
+            (dict(num_waiting=MAX_WAITING_REQS + 1), "queue"),
+        ):
+            self.assertEqual(_decide(_read_only(), **overrides), (None, reason))
 
 
-def _scheduler_with_waiting(num_waiting: int, entry_time: float) -> Scheduler:
+def _waiting_req(rid: str, entry_time: float = 1e12):
+    return SimpleNamespace(
+        rid=rid, time_stats=SimpleNamespace(wait_queue_entry_time=entry_time)
+    )
+
+
+def _scheduler_with_waiting(*reqs) -> Scheduler:
     s = Scheduler.__new__(Scheduler)
-    s._prefill_decode_interval_remaining = 0
     s._slack_held_prefill = None
     s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     s.tree_cache = Mock()
-    s.waiting_queue = [
-        SimpleNamespace(
-            rid=f"r{i}", time_stats=SimpleNamespace(wait_queue_entry_time=entry_time)
-        )
-        for i in range(num_waiting)
-    ]
+    s.waiting_queue = list(reqs)
     return s
 
 
@@ -104,37 +105,33 @@ _DECODING_12 = SimpleNamespace(is_prefill_only=False, batch_size=lambda: 12)
 _PEEK = "sglang.srt.managers.scheduler.peek_uncached_len"
 
 
-class TestSchedulerSlackHook(CustomTestCase):
-    def test_disabled_never_holds_nor_reads_the_tree(self):
-        s = _scheduler_with_waiting(1, entry_time=1e12)
-        with patch(_PEEK, return_value=22000) as peek:
-            self.assertFalse(s._should_defer_prefill(_DECODING_12))
+def _peek_by_rid(req, tree_cache):
+    return 1500 if req.rid.startswith("small") else 22000
+
+
+class TestSchedulerSlackHold(CustomTestCase):
+    def test_disabled_holds_nothing_nor_reads_the_tree(self):
+        s = _scheduler_with_waiting(_waiting_req("big"))
+        with patch(_PEEK, side_effect=_peek_by_rid) as peek:
+            self.assertIsNone(s._held_prefill_within_slack(_DECODING_12))
         peek.assert_not_called()
 
-    def test_long_queue_never_holds_nor_reads_the_tree(self):
-        s = _scheduler_with_waiting(MAX_WAITING_REQS + 1, entry_time=1e12)
+    def test_holds_the_big_request_then_logs_why_it_was_released(self):
+        big, small = _waiting_req("big"), _waiting_req("small")
+        s = _scheduler_with_waiting(small, big)
         with (
             envs.SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL.override(True),
-            patch(_PEEK, return_value=100) as peek,
+            patch(_PEEK, side_effect=_peek_by_rid),
         ):
-            self.assertFalse(s._should_defer_prefill(_DECODING_12))
-        peek.assert_not_called()
-
-    def test_enabled_holds_then_logs_one_release(self):
-        s = _scheduler_with_waiting(1, entry_time=1e12)
-        with (
-            envs.SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL.override(True),
-            patch(_PEEK, return_value=22000),
-        ):
-            self.assertTrue(s._should_defer_prefill(_DECODING_12))
-            self.assertTrue(s._should_defer_prefill(_DECODING_12))
-            s.waiting_queue[0].time_stats.wait_queue_entry_time = 0.0
+            self.assertIs(s._held_prefill_within_slack(_DECODING_12), big)
+            self.assertIs(s._held_prefill_within_slack(_DECODING_12), big)
+            s.waiting_queue.append(_waiting_req("big2"))
             with self.assertLogs("sglang.srt.managers.scheduler", "INFO") as logs:
-                self.assertFalse(s._should_defer_prefill(_DECODING_12))
-                self.assertFalse(s._should_defer_prefill(_DECODING_12))
+                self.assertIsNone(s._held_prefill_within_slack(_DECODING_12))
+                self.assertIsNone(s._held_prefill_within_slack(_DECODING_12))
         self.assertEqual(len(logs.records), 1)
-        self.assertIn("rid='r0'", logs.output[0])
-        self.assertIn("uncached_tokens=22000", logs.output[0])
+        for field in ("rid='big'", "reason=other_big", "uncached_tokens=22000"):
+            self.assertIn(field, logs.output[0])
 
 
 def _num_nodes(cache, node_id) -> int:

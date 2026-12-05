@@ -334,8 +334,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
 from sglang.srt.managers.scheduler_components.prefill_slack_deferral import (
-    MAX_WAITING_REQS,
-    should_hold_prefill,
+    big_prefill_to_hold,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
@@ -1582,23 +1581,20 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
-    def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
-        if self._defer_for_decode_interval(running_batch):
-            return True
-        return self._hold_prefill_within_slack(running_batch)
-
-    def _hold_prefill_within_slack(self, running_batch: ScheduleBatch) -> bool:
+    def _held_prefill_within_slack(self, running_batch: ScheduleBatch) -> Optional[Req]:
         if not envs.SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL.get():
-            return False
+            return None
         now = time.perf_counter()
-        hold = len(self.waiting_queue) <= MAX_WAITING_REQS and should_hold_prefill(
+        waiting = list(self.waiting_queue)
+        index, reason = big_prefill_to_hold(
             now=now,
+            num_waiting=len(waiting),
             waiting=(
                 (
                     req.time_stats.wait_queue_entry_time,
                     peek_uncached_len(req, self.tree_cache),
                 )
-                for req in self.waiting_queue
+                for req in waiting
             ),
             num_decoding=(
                 0 if running_batch.is_prefill_only else running_batch.batch_size()
@@ -1610,20 +1606,23 @@ class Scheduler(
             prefill_tokens_per_s=envs.SGLANG_PREFILL_SLACK_TOKENS_PER_S.get(),
             margin_s=envs.SGLANG_PREFILL_SLACK_MARGIN_S.get(),
         )
-        if hold and self._slack_held_prefill is None:
-            head = next(iter(self.waiting_queue))
-            uncached = peek_uncached_len(head, self.tree_cache)
-            self._slack_held_prefill = (head.rid, uncached, now)
-        elif not hold and self._slack_held_prefill is not None:
-            rid, uncached, since = self._slack_held_prefill
+        held = None if index is None else waiting[index]
+        record = self._slack_held_prefill
+        if record is not None and (held is None or held.rid != record[0]):
+            rid, uncached, since = record
             logger.info(
-                f"Prefill slack deferral released {rid=}: uncached_tokens={uncached}, "
-                f"held={now - since:.3f}s, waiting={len(self.waiting_queue)}"
+                f"Prefill slack deferral released {rid=}: "
+                f"reason={reason if held is None else 'replaced'}, "
+                f"uncached_tokens={uncached}, held={now - since:.3f}s, "
+                f"waiting={len(waiting)}"
             )
-            self._slack_held_prefill = None
-        return hold
+            record = None
+        if held is not None and record is None:
+            record = (held.rid, peek_uncached_len(held, self.tree_cache), now)
+        self._slack_held_prefill = record
+        return held
 
-    def _defer_for_decode_interval(self, running_batch: ScheduleBatch) -> bool:
+    def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -5291,7 +5290,13 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        # Smaller prefills behind the held one are still admitted.
+        held_req = self._held_prefill_within_slack(running_batch)
         for req in candidates:
+            if req is held_req:
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                continue
             if bounded_active and not self.policy.allows_admission(req):
                 break
             # A spent pass budget admits no one, even before the first

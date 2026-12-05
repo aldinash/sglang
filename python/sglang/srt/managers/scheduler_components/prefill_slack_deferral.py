@@ -1,15 +1,16 @@
-"""Hold a big prefill while requests decode, within the TTFT deadlines of the queue."""
+"""Hold one big prefill while requests decode, within its TTFT deadline; the
+small prefills behind it are admitted as usual."""
 
-from itertools import chain
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 # Arbitrary; bounds the prefix lookups of one scheduler pass.
 MAX_WAITING_REQS = 8
 
 
-def should_hold_prefill(
+def big_prefill_to_hold(
     *,
     now: float,
+    num_waiting: int,
     waiting: Iterable[Tuple[float, int]],
     num_decoding: int,
     chunk_in_progress: bool,
@@ -18,20 +19,29 @@ def should_hold_prefill(
     ttft_target_s: float,
     prefill_tokens_per_s: float,
     margin_s: float,
-) -> bool:
-    """Whether to hold the head of `waiting`, the (entry time, uncached tokens) of each
-    waiting request in admission order; read lazily and only as far as needed."""
-    if chunk_in_progress or num_decoding < min_decode_reqs:
-        return False
-    waiting = iter(waiting)
-    head = next(waiting, None)
-    if head is None or head[1] < min_uncached_tokens:
-        return False
-    queued_tokens = 0
-    for entry_time, uncached_tokens in chain((head,), waiting):
-        # A prefill finishes after the prefills queued ahead of it.
-        queued_tokens += uncached_tokens
-        prefill_s = queued_tokens / prefill_tokens_per_s
-        if now >= entry_time + ttft_target_s - prefill_s - margin_s:
-            return False
-    return True
+) -> Tuple[Optional[int], str]:
+    """The position in `waiting`, the (entry time, uncached tokens) of each waiting
+    request in admission order, of the prefill to hold; else None and why not."""
+    if chunk_in_progress:
+        return None, "chunk"
+    if num_decoding < min_decode_reqs:
+        return None, "decoders"
+    if num_waiting > MAX_WAITING_REQS:
+        return None, "queue"
+    big = None
+    small_tokens = 0
+    for index, (entry_time, uncached_tokens) in enumerate(waiting):
+        if uncached_tokens < min_uncached_tokens:
+            small_tokens += uncached_tokens
+        elif big is not None:
+            return None, "other_big"
+        else:
+            big = index, entry_time, uncached_tokens
+    if big is None:
+        return None, "no_big"
+    index, entry_time, uncached_tokens = big
+    # The small prefills waiting run before the held one.
+    prefill_s = (uncached_tokens + small_tokens) / prefill_tokens_per_s
+    if now >= entry_time + ttft_target_s - prefill_s - margin_s:
+        return None, "deadline"
+    return index, "hold"
