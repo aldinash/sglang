@@ -334,6 +334,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
 from sglang.srt.managers.scheduler_components.prefill_slack_deferral import (
+    MAX_WAITING_REQS,
     should_hold_prefill,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
@@ -1589,13 +1590,16 @@ class Scheduler(
     def _hold_prefill_within_slack(self, running_batch: ScheduleBatch) -> bool:
         if not envs.SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL.get():
             return False
-        head = next(iter(self.waiting_queue), None)
         now = time.perf_counter()
-        uncached = 0 if head is None else peek_uncached_len(head, self.tree_cache)
-        hold = head is not None and should_hold_prefill(
+        hold = len(self.waiting_queue) <= MAX_WAITING_REQS and should_hold_prefill(
             now=now,
-            entry_time=head.time_stats.wait_queue_entry_time,
-            uncached_tokens=uncached,
+            waiting=(
+                (
+                    req.time_stats.wait_queue_entry_time,
+                    peek_uncached_len(req, self.tree_cache),
+                )
+                for req in self.waiting_queue
+            ),
             num_decoding=(
                 0 if running_batch.is_prefill_only else running_batch.batch_size()
             ),
@@ -1607,12 +1611,14 @@ class Scheduler(
             margin_s=envs.SGLANG_PREFILL_SLACK_MARGIN_S.get(),
         )
         if hold and self._slack_held_prefill is None:
+            head = next(iter(self.waiting_queue))
+            uncached = peek_uncached_len(head, self.tree_cache)
             self._slack_held_prefill = (head.rid, uncached, now)
         elif not hold and self._slack_held_prefill is not None:
-            rid, held_uncached, since = self._slack_held_prefill
+            rid, uncached, since = self._slack_held_prefill
             logger.info(
-                f"Prefill slack deferral released {rid=}: "
-                f"uncached_tokens={held_uncached}, held={now - since:.3f}s"
+                f"Prefill slack deferral released {rid=}: uncached_tokens={uncached}, "
+                f"held={now - since:.3f}s, waiting={len(self.waiting_queue)}"
             )
             self._slack_held_prefill = None
         return hold
