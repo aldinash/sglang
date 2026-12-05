@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
@@ -226,6 +227,9 @@ def match_kv_cache(
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
         )
+    acct = cache_accounting.ACCOUNTING
+    if acct is not None:
+        acct.stash_match(req, match_result, input_len=len(token_ids))
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,

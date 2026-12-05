@@ -91,6 +91,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+from sglang.srt.mem_cache.unified_cache import accounting as cache_accounting
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -1167,6 +1168,31 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> EvictResult:
         if self.disable:
             return EvictResult()
+        acct = cache_accounting.ACCOUNTING
+        if acct is None:
+            return self._evict_impl(params, demand=demand, satisfied=satisfied)
+        acct.evict_begin(
+            "evict",
+            requested={
+                "full_tokens": params.num_tokens,
+                "state_slots": params.mamba_num,
+                "to_target": satisfied is not None or demand is not None,
+            },
+        )
+        result = None
+        try:
+            result = self._evict_impl(params, demand=demand, satisfied=satisfied)
+        finally:
+            acct.evict_end(result)
+        return result
+
+    def _evict_impl(
+        self,
+        params: EvictParams,
+        *,
+        demand: Optional[dict[ComponentType, int]],
+        satisfied: Optional[Callable[[], bool]],
+    ) -> EvictResult:
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1776,6 +1802,9 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        acct = cache_accounting.ACCOUNTING
+        if acct is not None:
+            acct.on_checkpoint(req, up_to=up_to, is_finished=is_finished)
         if is_finished:
             if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
                 self._touch_prompt_checkpoint(req, previous_prefix_len)
