@@ -846,6 +846,29 @@ class MambaComponent(TreeComponent):
                 self._cost_mark_used(node)
             self.tree_core._update_evictable_leaf_sets(node)
 
+    def release_cow_source_lock(self, req: Req) -> None:
+        """Drop the request's lock on its matched state (its COW source) and keep
+        its KV locks. Only once the prefill has copied that state into the
+        request's own slot: the request never reads the tree's copy again."""
+        lock = req.lock
+        ct = self.component_type
+        if (
+            lock is None
+            or lock.swa_released
+            or ct in lock.receipt.skipped_lock_components
+        ):
+            return
+        self.cache.dec_lock_ref(
+            lock.node,
+            replace(
+                lock.receipt,
+                skipped_lock_components=tuple(
+                    c for c in self.cache.tree_components if c != ct
+                ),
+            ),
+        )
+        lock.receipt.skipped_lock_components += (ct,)
+
     def _try_alloc_mamba_slot(
         self, req: Optional[Req] = None
     ) -> Optional[torch.Tensor]:
@@ -854,24 +877,8 @@ class MambaComponent(TreeComponent):
         slot = storage.take_state_slots(sub_pool, 1)
         if slot is None:
             if req is not None and get_exec().mamba.enable_mamba_extra_buffer_lazy:
-                lock = req.lock
-                ct = self.component_type
-                if (
-                    lock is not None
-                    and not lock.swa_released
-                    and ct not in lock.receipt.skipped_lock_components
-                ):
-                    # Prefill has consumed the COW source; retain only its KV locks.
-                    self.cache.dec_lock_ref(
-                        lock.node,
-                        replace(
-                            lock.receipt,
-                            skipped_lock_components=tuple(
-                                c for c in self.cache.tree_components if c != ct
-                            ),
-                        ),
-                    )
-                    lock.receipt.skipped_lock_components += (ct,)
+                # Prefill has consumed the COW source; retain only its KV locks.
+                self.release_cow_source_lock(req)
             self.cache.evict_for_alloc(KVDemand(state_slots=1))
             slot = storage.take_state_slots(sub_pool, 1)
         return slot

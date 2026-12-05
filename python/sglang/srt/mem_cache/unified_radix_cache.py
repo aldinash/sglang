@@ -1865,6 +1865,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp.cleanup_after_caching_req(
                     req, is_finished=is_finished, insert_params=insert_params
                 )
+            state = self.components.get(self.slot_id(TREE_STATE))
+            if (
+                envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+                and state is not None
+                and not is_finished
+                and up_to >= len(req.origin_input_ids)
+            ):
+                # Nothing was inserted (level 2 defers a running request's state to
+                # its finish), so the re-lock below that leaves the matched state
+                # evictable never runs. Release it here once the prompt is done: its
+                # first chunk has copied the state into the request's own slot.
+                state.release_cow_source_lock(req)
             return
 
         kv_indices = kv_indices_orig[:effective_cache_len]
