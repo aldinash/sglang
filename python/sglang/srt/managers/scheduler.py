@@ -333,6 +333,9 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
+from sglang.srt.managers.scheduler_components.prefill_slack_deferral import (
+    should_hold_prefill,
+)
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -371,7 +374,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    peek_uncached_len,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -1527,6 +1534,8 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
+        # (rid, uncached tokens, hold start) of the prefill held within its TTFT slack.
+        self._slack_held_prefill: Optional[Tuple[str, int, float]] = None
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1573,6 +1582,42 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self._defer_for_decode_interval(running_batch):
+            return True
+        return self._hold_prefill_within_slack(running_batch)
+
+    def _hold_prefill_within_slack(self, running_batch: ScheduleBatch) -> bool:
+        if not envs.SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL.get():
+            return False
+        head = next(iter(self.waiting_queue), None)
+        now = time.perf_counter()
+        uncached = 0 if head is None else peek_uncached_len(head, self.tree_cache)
+        hold = head is not None and should_hold_prefill(
+            now=now,
+            entry_time=head.time_stats.wait_queue_entry_time,
+            uncached_tokens=uncached,
+            num_decoding=(
+                0 if running_batch.is_prefill_only else running_batch.batch_size()
+            ),
+            chunk_in_progress=self.chunked_req is not None,
+            min_decode_reqs=envs.SGLANG_PREFILL_SLACK_MIN_DECODE_REQS.get(),
+            min_uncached_tokens=envs.SGLANG_PREFILL_SLACK_MIN_UNCACHED_TOKENS.get(),
+            ttft_target_s=envs.SGLANG_PREFILL_SLACK_TTFT_TARGET_S.get(),
+            prefill_tokens_per_s=envs.SGLANG_PREFILL_SLACK_TOKENS_PER_S.get(),
+            margin_s=envs.SGLANG_PREFILL_SLACK_MARGIN_S.get(),
+        )
+        if hold and self._slack_held_prefill is None:
+            self._slack_held_prefill = (head.rid, uncached, now)
+        elif not hold and self._slack_held_prefill is not None:
+            rid, held_uncached, since = self._slack_held_prefill
+            logger.info(
+                f"Prefill slack deferral released {rid=}: "
+                f"uncached_tokens={held_uncached}, held={now - since:.3f}s"
+            )
+            self._slack_held_prefill = None
+        return hold
+
+    def _defer_for_decode_interval(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
 

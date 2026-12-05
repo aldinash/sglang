@@ -769,6 +769,15 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Hold a waiting prefill of >= MIN_UNCACHED_TOKENS while >= MIN_DECODE_REQS
+    # decode, until arrival + TTFT_TARGET_S - uncached / TOKENS_PER_S - MARGIN_S.
+    SGLANG_ENABLE_PREFILL_SLACK_DEFERRAL = EnvBool(False)
+    SGLANG_PREFILL_SLACK_MIN_DECODE_REQS = EnvInt(8)
+    SGLANG_PREFILL_SLACK_MIN_UNCACHED_TOKENS = EnvInt(8192)
+    SGLANG_PREFILL_SLACK_TTFT_TARGET_S = EnvFloat(5.0)
+    # Fits Qwen3.8-27B-FP8 on one H100 (~21k uncached tokens in ~2 s).
+    SGLANG_PREFILL_SLACK_TOKENS_PER_S = EnvFloat(11000.0)
+    SGLANG_PREFILL_SLACK_MARGIN_S = EnvFloat(1.0)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 

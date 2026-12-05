@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
@@ -250,6 +251,33 @@ def match_kv_cache(
     if match_result.cache_protected_len is not None:
         req.kv.protect_prefix(match_result.cache_protected_len)
     return match_result
+
+
+def peek_uncached_len(req: Req, tree_cache: UnifiedRadixCache) -> int:
+    """Tokens req would prefill past the device prefix match_kv_cache adopts,
+    read without splitting nodes, locking or refreshing LRU."""
+    token_ids = req.origin_input_ids + req.output_ids
+    key = _req_radix_key(
+        tree_cache, req, token_ids, req._compute_max_prefix_len(len(token_ids))
+    )
+    tree_core = tree_cache.tree_core
+    matched_len, node_id, _ = tree_core.match_full_device_prefix(key)
+    if tree_cache.is_mamba_enabled:
+        # A hybrid prefix is reusable only up to the deepest whole node holding a state.
+        (path,) = tree_core.collect_path_info([node_id])
+        matched_len = max(
+            (
+                node.path_end
+                for node in path
+                if node.path_end <= matched_len
+                and tree_core.get_component_device_value(
+                    node.node_id, ComponentType.MAMBA
+                )
+                is not None
+            ),
+            default=0,
+        )
+    return len(token_ids) - matched_len
 
 
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
